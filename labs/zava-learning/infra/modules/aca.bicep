@@ -40,6 +40,7 @@ param nsgLaneSubnetId string
 
 @description('''quiz-app (app lane) replica bounds. Healthy default 1..3;
 chaos/break-app.ps1 sets both to 0 so only the app lane returns 502.''')
+@minValue(1)
 param appLaneMinReplicas int = 1
 param appLaneMaxReplicas int = 3
 

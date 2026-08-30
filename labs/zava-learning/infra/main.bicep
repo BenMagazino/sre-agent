@@ -45,6 +45,7 @@ param seedAuditFindings bool = false
 @description('appgw lane: health probe path for the quiz-appgw backend (healthy: /health).')
 param appgwLaneProbePath string = '/health'
 @description('app lane: quiz-app replica floor (healthy: 1; break sets 0).')
+@minValue(1)
 param appLaneMinReplicas int = 1
 @description('app lane: quiz-app replica ceiling (healthy: 3; break sets 0).')
 param appLaneMaxReplicas int = 3
