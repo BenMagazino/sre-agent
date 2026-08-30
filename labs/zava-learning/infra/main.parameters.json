@@ -3,6 +3,7 @@
   "contentVersion": "1.0.0.0",
   "parameters": {
     "environmentName": { "value": "${AZURE_ENV_NAME}" },
+    "resourceGroupName": { "value": "${AZURE_RESOURCE_GROUP}" },
     "location": { "value": "${AZURE_LOCATION}" },
     "dbLocation": { "value": "westus3" },
     "pagerDutyWebhookUrl": { "value": "${PAGERDUTY_WEBHOOK_URL}" },
@@ -12,7 +13,7 @@
     "assessmentMinReplicas": { "value": 1 },
     "assessmentMaxReplicas": { "value": 3 },
 
-    "injectLegacyDenyNsgLane": { "value": false },
+    "injectLegacyDenyNsgLane": { "value": true },
     "seedAuditFindings": { "value": true },
     "appgwLaneProbePath": { "value": "/health" },
     "appLaneMinReplicas": { "value": 1 },
@@ -20,7 +21,6 @@
 
     "dbAdminPassword": { "value": "${POSTGRES_ADMIN_PASSWORD}" },
     "dbPoolPassword": { "value": "${POSTGRES_POOL_PASSWORD}" },
-    "vmAdminPassword": { "value": "${VM_ADMIN_PASSWORD}" },
-    "deployerIp": { "value": "${DEPLOYER_IP}" }
+    "vmAdminPassword": { "value": "${VM_ADMIN_PASSWORD}" }
   }
 }
