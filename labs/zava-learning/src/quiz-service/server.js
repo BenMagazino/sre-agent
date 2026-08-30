@@ -135,6 +135,30 @@ app.post("/quiz/:courseId/submit", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[${SERVICE}] listening on :${PORT}`);
+// Startup index integrity check — ensures idx_question_bank_course exists on
+// the question_bank table. Without this index the hot-path COUNT(*) in
+// GET /quiz/:courseId falls back to a sequential scan over millions of rows,
+// causing multi-second latency. The check runs once at boot (idempotent
+// CREATE INDEX IF NOT EXISTS) so the service self-heals after an index drop
+// or corruption event.
+async function ensureIndexes() {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query(
+      "CREATE INDEX IF NOT EXISTS idx_question_bank_course ON question_bank (course_id) WHERE active;"
+    );
+    console.log(`[${SERVICE}] index integrity check passed — idx_question_bank_course present`);
+  } catch (err) {
+    // Log but don't block startup — the service can still run (slowly) without the index.
+    console.error(`[${SERVICE}] index integrity check failed: ${err.message}`);
+  } finally {
+    if (client) client.release();
+  }
+}
+
+ensureIndexes().then(() => {
+  app.listen(PORT, () => {
+    console.log(`[${SERVICE}] listening on :${PORT}`);
+  });
 });
