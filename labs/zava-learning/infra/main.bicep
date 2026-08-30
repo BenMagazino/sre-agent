@@ -43,6 +43,7 @@ param injectLegacyDenyNsgLane bool = false
 @description('Seed standing NSG audit loopholes (VM NSG over-permissive rules + an orphaned NSG) for the weekly NSG audit to find. Benign in this lab; default false.')
 param seedAuditFindings bool = false
 @description('appgw lane: health probe path for the quiz-appgw backend (healthy: /health).')
+@allowed(['/health'])
 param appgwLaneProbePath string = '/health'
 @description('app lane: quiz-app replica floor (healthy: 1; break sets 0).')
 param appLaneMinReplicas int = 1
