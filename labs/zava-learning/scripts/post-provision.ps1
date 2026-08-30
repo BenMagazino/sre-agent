@@ -50,12 +50,6 @@ foreach ($app in $laneApps) {
   az containerapp update --resource-group $ResourceGroup --name $app --image $quizImageRef -o none
 }
 
-Write-Host "Opening PostgreSQL firewall for the deployer IP..." -ForegroundColor Yellow
-$server = Get-PgServerName -ResourceGroup $ResourceGroup
-$deployerIp = (Invoke-RestMethod -Uri "https://api.ipify.org" -TimeoutSec 15).Trim()
-az postgres flexible-server firewall-rule create --resource-group $ResourceGroup --name $server `
-  --rule-name "AllowDeployerPostProvision" --start-ip-address $deployerIp --end-ip-address $deployerIp -o none
-
 $schemaPath = Join-Path $repoRoot "src\db\schema.sql"
 Write-Host "Seeding database zava from src\db\schema.sql..." -ForegroundColor Yellow
 Invoke-PgSql -ResourceGroup $ResourceGroup -Database "zava" -FilePath $schemaPath
@@ -63,8 +57,6 @@ Write-Host "Seeding database zava_query from src\db\schema.sql..." -ForegroundCo
 Invoke-PgSql -ResourceGroup $ResourceGroup -Database "zava_query" -FilePath $schemaPath
 
 Write-Host "Creating/updating app_pool role grants..." -ForegroundColor Yellow
-$poolPw = Get-KvSecret -ResourceGroup $ResourceGroup -Name "db-pool-password"
-$poolPwSql = $poolPw.Replace("'", "''")
 $poolSqlTemplate = @(
   'DO $$',
   'BEGIN',
@@ -77,8 +69,8 @@ $poolSqlTemplate = @(
   'GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO app_pool;',
   'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_pool;'
 ) -join "`n"
-$poolSql = $poolSqlTemplate.Replace("__POOL_PASSWORD__", $poolPwSql)
-Invoke-PgSql -ResourceGroup $ResourceGroup -Database "zava" -Sql $poolSql
+Invoke-PgSql -ResourceGroup $ResourceGroup -Database "zava" -Sql $poolSqlTemplate `
+  -PlaceholderSecretName "db-pool-password"
 
 # Resolve the public entry point (App Gateway public IP FQDN).
 $pip = az network public-ip list -g $ResourceGroup --query "[?starts_with(name,'pip-agw')].dnsSettings.fqdn | [0]" -o tsv

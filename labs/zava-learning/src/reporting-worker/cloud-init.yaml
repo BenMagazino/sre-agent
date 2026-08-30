@@ -5,6 +5,9 @@
 # (tag: zava-export). When the data disk fills up the export write fails and the worker logs
 # a symptom-only failure line that the Azure Monitor alert pages on. The raw "No space left
 # on device" error is also logged so the SRE Agent can diagnose disk pressure.
+package_update: true
+packages:
+  - postgresql-client
 disk_setup:
   /dev/disk/azure/data/by-lun/0:
     table_type: gpt

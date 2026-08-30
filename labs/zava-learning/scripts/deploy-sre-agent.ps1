@@ -35,7 +35,7 @@ if (-not $AgentName) {
 }
 
 Write-Host "Discovering lab resources in $ResourceGroup..." -ForegroundColor Cyan
-$identityId   = az identity list -g $ResourceGroup --query "[0].id" -o tsv
+$identityId   = az identity list -g $ResourceGroup --query "[?starts_with(name,'id-zava-agent-')].id | [0]" -o tsv
 $aiName       = az resource list -g $ResourceGroup --resource-type "Microsoft.Insights/components" --query "[0].name" -o tsv
 $aiId         = az resource show -g $ResourceGroup -n $aiName --resource-type "Microsoft.Insights/components" --query id -o tsv
 $aiAppId      = az resource show -g $ResourceGroup -n $aiName --resource-type "Microsoft.Insights/components" --query properties.AppId -o tsv
@@ -43,10 +43,10 @@ $aiConn       = az resource show -g $ResourceGroup -n $aiName --resource-type "M
 $rgId         = az group show -n $ResourceGroup --query id -o tsv
 if (-not $Location) { $Location = az group show -n $ResourceGroup --query location -o tsv }
 
-if (-not ($identityId -and $aiId)) { throw "Could not discover required resources in $ResourceGroup." }
+if (-not ($identityId -and $aiId)) { throw "Could not discover the dedicated SRE Agent identity and monitoring resources in $ResourceGroup." }
 
 Write-Host "Deploying SRE Agent '$AgentName' (platform: $IncidentPlatform)..." -ForegroundColor Cyan
-az deployment group create `
+$deploymentOutputs = az deployment group create `
   --resource-group $ResourceGroup `
   --name "sre-agent-$(Get-Date -Format 'yyyyMMddHHmmss')" `
   --template-file (Join-Path $repoRoot "infra/modules/sre-agent.bicep") `
@@ -62,6 +62,10 @@ az deployment group create `
       modelProvider=$ModelProvider `
       modelName=$ModelName `
   --query "properties.outputs" -o json
+if ($LASTEXITCODE -ne 0) {
+  throw "SRE Agent deployment failed. Review the Azure deployment error above."
+}
+$deploymentOutputs
 
 Write-Host "SRE Agent provisioned (deployment only)." -ForegroundColor Green
 Write-Host "Next: apply agent CONFIG (connectors/skills/incident filter/KB/tools) via Azure MCP -" -ForegroundColor Yellow

@@ -9,8 +9,7 @@ param(
 . "$PSScriptRoot\_common.ps1"
 
 Write-Host "[fix-secret] Restoring the secret-lane DB password from the baseline secret..." -ForegroundColor Yellow
-$realPassword = Get-KvSecret -ResourceGroup $ResourceGroup -Name "db-password"
-Set-KvSecret -ResourceGroup $ResourceGroup -Name "db-password-secretlane" -Value $realPassword
+Copy-KvSecret -ResourceGroup $ResourceGroup -SourceName "db-password" -DestinationName "db-password-secretlane"
 
 Write-Host "  Forcing $AppName to re-read Key Vault secret state..." -ForegroundColor Gray
 $stamp = Get-Date -Format "yyyyMMddHHmmss"

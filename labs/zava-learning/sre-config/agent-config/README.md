@@ -1,31 +1,30 @@
-# Zava Learning — SRE Agent configuration (applied via Azure MCP)
+# Zava Learning — SRE Agent configuration
 
 The agent **resource** is deployed with Bicep (`infra/modules/sre-agent.bicep`).
 Everything in this folder is the agent's **configuration**, applied to the running
-agent with the **public Azure MCP SRE Agent tools** (`@azure/mcp@3.0.0-beta.16`+).
-Because the Azure MCP server is publicly distributed, anyone running this lab can
-apply the same configuration the same way.
+agent with the **public Azure MCP SRE Agent tools** (`@azure/mcp@3.0.0-beta.16`+) and the
+supported SRE Agent data-plane APIs used by the Azure portal.
 
 ## What gets applied
 
 | Artifact | Purpose | Applied as |
 |---|---|---|
 | `connectors.json` | App Insights, Log Analytics, Azure Monitor, Microsoft Learn (MCP) data connectors | connector create |
-| `skills/connectivity-triage/SKILL.md` | Edge/network incident runbook (App Gateway → NSG → ACA LB → APIs) | srectl skill apply |
-| `skills/performance-investigation/SKILL.md` | App-tier incident runbook | srectl skill apply |
-| `skills/rbac-audit/SKILL.md` | Read-only least-privilege audit | srectl skill apply |
-| `skills/pr-delivery/SKILL.md` | Single owner of GitHub PR creation for an IaC or code fix; applies after live mitigation, and the PR it produces is referenced by `servicenow-change-management` | srectl skill apply |
-| `skills/rca-analysis/SKILL.md` | RCA narrative — timeline, 5-Whys, contributing factors | srectl skill apply |
-| `skills/evidence-before-after/SKILL.md` | Class-aware visual evidence — before/after path diagram for connectivity/config faults, time-series charts for performance/availability faults, plus a delta table | srectl skill apply |
-| `skills/recommendations-next-steps/SKILL.md` | Prioritized preventive/detective/process actions with owners + dates | srectl skill apply |
-| `skills/zava-reporting/SKILL.md` | Presents a branded **in-thread** executive summary (markdown + before/after visuals inline), then produces the downloadable deliverables (PPT deck / HTML email / Teams card), or whichever subset the agent requests — **deliverable-only, does not send** | srectl skill apply |
-| `skills/pagerduty-incident-update/SKILL.md` | PagerDuty communication & closure — acknowledge, post a symptom-only summary note (with PR/CR links), and resolve once recovery is verified | srectl skill apply |
-| `skills/servicenow-change-management/SKILL.md` | Single owner of the ServiceNow Change Request + attachment tools; applies after a PR is opened for the durable fix | srectl skill apply |
+| `skills/connectivity-triage/SKILL.md` | Edge/network incident runbook (App Gateway → NSG → ACA LB → APIs) | data-plane skill PUT |
+| `skills/performance-investigation/SKILL.md` | App-tier incident runbook | data-plane skill PUT |
+| `skills/rbac-audit/SKILL.md` | Read-only least-privilege audit | data-plane skill PUT |
+| `skills/pr-delivery/SKILL.md` | Single owner of GitHub PR creation for an IaC or code fix; applies after live mitigation, and the PR it produces is referenced by `servicenow-change-management` | data-plane skill PUT |
+| `skills/rca-analysis/SKILL.md` | RCA narrative — timeline, 5-Whys, contributing factors | data-plane skill PUT |
+| `skills/evidence-before-after/SKILL.md` | Class-aware visual evidence — before/after path diagram for connectivity/config faults, time-series charts for performance/availability faults, plus a delta table | data-plane skill PUT |
+| `skills/recommendations-next-steps/SKILL.md` | Prioritized preventive/detective/process actions with owners + dates | data-plane skill PUT |
+| `skills/zava-reporting/SKILL.md` | Presents a branded **in-thread** executive summary (markdown + before/after visuals inline), then produces the downloadable deliverables (PPT deck / HTML email / Teams card), or whichever subset the agent requests — **deliverable-only, does not send** | data-plane skill PUT |
+| `skills/pagerduty-incident-update/SKILL.md` | PagerDuty communication & closure — acknowledge, post a symptom-only summary note (with PR/CR links), and resolve once recovery is verified | data-plane skill PUT |
+| `skills/servicenow-change-management/SKILL.md` | Single owner of the ServiceNow Change Request + attachment tools; applies after a PR is opened for the durable fix | data-plane skill PUT |
 | `incident-filter.json` | Symptom-keyed response routing (`titleContains: Zava` → default agent, autonomous) | incident filter create |
 | `../knowledge-base/zava-learning-architecture.md` | Architecture KB | knowledge upload |
 | `../templates/zava-brand.md` | Zava corporate reporting/brand standard (colors, tone, layouts) — cited by the reporting skills via `SearchMemory` | knowledge upload (`zava-brand`) |
 | `../templates/zava-report-template.md` | Canonical incident-report skeleton + deck/email/Teams formats | knowledge upload (`zava-report-template`) |
-| `../tools/CreateServiceNowChangeRequest/` `../tools/UploadServiceNowAttachment/` | Custom ServiceNow PythonTools (referenced by the `servicenow-change-management` skill) | srectl tool apply |
+| `../tools/CreateServiceNowChangeRequest/` `../tools/UploadServiceNowAttachment/` | Custom ServiceNow Python function tools (referenced by the `servicenow-change-management` skill) | data-plane tool PUT |
 
 ## Placeholders (substituted at apply time from the lab RG / your inputs)
 
@@ -43,23 +42,23 @@ apply the same configuration the same way.
    ```
 3. **RBAC for the caller**: `Reader` (control plane) + `SRE Agent Administrator`
    (`e79298df-d852-4c6d-84f9-5d13249d1e55`) on the agent.
-4. **srectl** (the SRE Agent CLI) installed as a dotnet global tool — used to apply
-   skills with their structured `tools` list (azmcp `skills create` cannot set tools).
-   Override its path with `SRECTL_EXE` if it isn't on the default `~/.dotnet/tools` path.
-5. **Secrets in env (never committed)** — see `.env.sample`:
+4. **Secrets in env (never committed)** — see `.env.sample`:
    PagerDuty REST API token, ServiceNow URL/user/pass.
 
 ## Apply
 
 `node scripts/configure-agent.mjs` substitutes the placeholders from the lab RG and your
-`.env`, then creates the connectors, registers the **custom PythonTools via srectl**, applies
-the **skills via srectl** (each `skills/<name>/SKILL.md` carries a `tools:` frontmatter list, so
-tools show selected in the portal — tools are registered *before* the skills that reference them),
-and sets the incident filter and knowledge against the target agent. ServiceNow is wired as
-**change management only** — through the custom PythonTools, not as an incident connector
+`.env`, then creates the connectors, registers the **custom Python function tools via the data
+plane**, applies the **skills via the data plane** (each `skills/<name>/SKILL.md` carries a `tools:`
+frontmatter list, so tools show selected in the portal — tools are registered *before* the skills
+that reference them), and sets the incident filter and knowledge against the target agent. Remote MCP
+references must use bare registered tool names such as `pagerduty_manage_incidents`, not
+connector-qualified names such as `pagerduty/pagerduty_manage_incidents`; qualified names appear
+selected in the portal but do not resolve in incident execution. ServiceNow is wired as
+**change management only** — through the custom Python function tools, not as an incident connector
 (incident management is PagerDuty's job).
-The script temporarily points srectl's global config (`~/.sreagent/config.json`) at the
-agent's data-plane endpoint and restores it afterwards. Re-running is idempotent.
+The script obtains a scoped Entra token from Azure CLI and calls the supported SRE Agent data-plane
+routes directly. Re-running is idempotent.
 
 ## Design note — symptom-only
 
@@ -94,4 +93,3 @@ pagerduty-incident-update  (acknowledge · summary note · resolve once recovery
   markdown + inline `Plot*` images, not HTML), then *produces* the downloadable deck/email/Teams
   artifacts — it does not send them. For this lab the `zava-incident-responder` runbook narrows the
   skill to **only the HTML report**.
-

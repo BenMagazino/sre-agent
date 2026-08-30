@@ -1,4 +1,4 @@
-// User-assigned managed identity + Azure Container Registry with AcrPull grant.
+// Separate app and SRE Agent identities plus Azure Container Registry.
 @description('Azure region for all resources.')
 param location string
 @description('Resource name suffix token.')
@@ -8,6 +8,12 @@ param tags object = {}
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-zava-${resourceToken}'
+  location: location
+  tags: tags
+}
+
+resource agentIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-zava-agent-${resourceToken}'
   location: location
   tags: tags
 }
@@ -37,5 +43,8 @@ resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 output identityId string = identity.id
 output identityClientId string = identity.properties.clientId
 output identityPrincipalId string = identity.properties.principalId
+output agentIdentityId string = agentIdentity.id
+output agentIdentityClientId string = agentIdentity.properties.clientId
+output agentIdentityPrincipalId string = agentIdentity.properties.principalId
 output registryName string = registry.name
 output registryLoginServer string = registry.properties.loginServer

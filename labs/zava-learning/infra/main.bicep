@@ -9,6 +9,11 @@ targetScope = 'subscription'
 param environmentName string
 
 @minLength(1)
+@maxLength(90)
+@description('Exact name of the resource group to create.')
+param resourceGroupName string = 'rg-zava-learning-${environmentName}'
+
+@minLength(1)
 @description('Primary Azure region for all resources.')
 param location string
 
@@ -67,8 +72,6 @@ param dbPoolPassword string
 @secure()
 @description('Admin password for the reporting-worker VM (disk scenario).')
 param vmAdminPassword string
-@description('Public IP of the deploying machine (adds a Postgres firewall rule for seeding). Empty to skip.')
-param deployerIp string = ''
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = {
@@ -77,7 +80,7 @@ var tags = {
 }
 
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
-  name: 'rg-zava-learning-${environmentName}'
+  name: resourceGroupName
   location: location
   tags: tags
 }
@@ -102,7 +105,6 @@ module db 'modules/db.bicep' = {
     resourceToken: resourceToken
     tags: tags
     administratorPassword: dbAdminPassword
-    deployerIp: deployerIp
   }
 }
 
@@ -114,6 +116,9 @@ module keyvault 'modules/keyvault.bicep' = {
     resourceToken: resourceToken
     tags: tags
     identityPrincipalId: identity.outputs.identityPrincipalId
+    vmPrincipalId: vm.outputs.vmPrincipalId
+    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId
+    vnetId: network.outputs.vnetId
     dbAdminPassword: dbAdminPassword
     dbPoolPassword: dbPoolPassword
   }
@@ -252,6 +257,7 @@ output AZURE_CONTAINER_REGISTRY_ENDPOINT string = identity.outputs.registryLogin
 output AZURE_CONTAINER_REGISTRY_NAME string = identity.outputs.registryName
 output AZURE_CONTAINER_ENVIRONMENT_NAME string = aca.outputs.environmentName
 output AZURE_MANAGED_IDENTITY_ID string = identity.outputs.identityId
+output AZURE_SRE_AGENT_IDENTITY_ID string = identity.outputs.agentIdentityId
 output ACA_NSG_NAME string = network.outputs.acaNsgName
 output APPGW_SUBNET_PREFIX string = network.outputs.appGwSubnetPrefix
 output PORTAL_INTERNAL_FQDN string = aca.outputs.portalFqdn

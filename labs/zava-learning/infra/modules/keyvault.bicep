@@ -20,6 +20,15 @@ param tags object = {}
 @description('Principal id of the container apps user-assigned identity (granted Secrets User).')
 param identityPrincipalId string
 
+@description('Principal id of the reporting VM system-assigned identity (granted Secrets Officer for private-network operations).')
+param vmPrincipalId string
+
+@description('Resource id of the subnet that hosts the Key Vault private endpoint.')
+param privateEndpointSubnetId string
+
+@description('Resource id of the VNet linked to the Key Vault private DNS zone.')
+param vnetId string
+
 @secure()
 @description('PostgreSQL admin password (stored as db-password and db-password-secretlane).')
 param dbAdminPassword string
@@ -38,8 +47,68 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     tenantId: tenant().tenantId
     enableRbacAuthorization: true
     enableSoftDelete: true
+    enablePurgeProtection: true
     softDeleteRetentionInDays: 7
-    publicNetworkAccess: 'Enabled'
+    publicNetworkAccess: 'Disabled'
+    networkAcls: {
+      bypass: 'None'
+      defaultAction: 'Deny'
+    }
+  }
+}
+
+resource privateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
+  name: 'privatelink.vaultcore.azure.net'
+  location: 'global'
+  tags: tags
+}
+
+resource privateDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
+  parent: privateDnsZone
+  name: 'zava-vnet-link'
+  location: 'global'
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: {
+      id: vnetId
+    }
+  }
+}
+
+resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {
+  name: 'pe-${vaultName}'
+  location: location
+  tags: tags
+  properties: {
+    subnet: {
+      id: privateEndpointSubnetId
+    }
+    privateLinkServiceConnections: [
+      {
+        name: 'vault'
+        properties: {
+          privateLinkServiceId: vault.id
+          groupIds: [
+            'vault'
+          ]
+        }
+      }
+    ]
+  }
+}
+
+resource privateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
+  parent: privateEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [
+      {
+        name: 'key-vault'
+        properties: {
+          privateDnsZoneId: privateDnsZone.id
+        }
+      }
+    ]
   }
 }
 
@@ -73,8 +142,22 @@ resource secretsUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// The VM is the controlled bridge for Key Vault data-plane operations because the vault
+// accepts traffic only from its private endpoint.
+var secretsOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
+resource vmSecretsOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(vault.id, vmPrincipalId, secretsOfficerRoleId)
+  scope: vault
+  properties: {
+    principalId: vmPrincipalId
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsOfficerRoleId)
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output vaultName string = vault.name
 output vaultUri string = vault.properties.vaultUri
+output privateEndpointName string = privateEndpoint.name
 output secretUriDbPassword string = '${vault.properties.vaultUri}secrets/db-password'
 output secretUriSecretLane string = '${vault.properties.vaultUri}secrets/db-password-secretlane'
 output secretUriPoolPassword string = '${vault.properties.vaultUri}secrets/db-pool-password'

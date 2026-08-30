@@ -3,9 +3,7 @@ kind: ExtendedAgentTool
 metadata:
   name: UploadServiceNowAttachment
 spec:
-  type: PythonTool
-  connector: ''
-  toolMode: Auto
+  type: PythonFunctionTool
   description: |-
     Attach a text document (e.g. a root-cause analysis / RCA report) to an existing ServiceNow record
     such as a Change Request. Provide the target table (default change_request), the record sys_id, a
@@ -13,7 +11,7 @@ spec:
   functionCode: |-
     import requests
 
-    # Injected at apply time from gitignored sre-config/.env (the PythonTool sandbox cannot read
+    # Injected at apply time from gitignored sre-config/.env (the Python sandbox cannot read
     # env vars, so credentials must be literal here). Committed source keeps @@...@@ placeholders.
     SERVICENOW_URL = "@@SERVICENOW_URL@@"
     SERVICENOW_USER = "@@SERVICENOW_USER@@"
@@ -42,9 +40,8 @@ spec:
         except Exception as e:
             return {"success": False, "error": str(e)}
   timeoutSeconds: 240
-  dependencies:
-  - requests
-  authScopes:
+  authEnabled: false
+  authScopes: []
   parameters:
   - name: table_sys_id
     type: string

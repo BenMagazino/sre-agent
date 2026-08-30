@@ -207,25 +207,93 @@ function Get-KeyVaultName {
   return $kv
 }
 
-function Get-KvSecret {
+function Get-KeyVaultUri {
+  param([Parameter(Mandatory)][string]$ResourceGroup)
+  $kv = Get-KeyVaultName -ResourceGroup $ResourceGroup
+  $uri = az keyvault show -g $ResourceGroup -n $kv --query properties.vaultUri -o tsv
+  if (-not $uri) { throw "Could not resolve the URI for Key Vault $kv." }
+  return $uri
+}
+
+function Invoke-VmPrivateCommand {
   param(
     [Parameter(Mandatory)][string]$ResourceGroup,
-    [Parameter(Mandatory)][string]$Name
+    [Parameter(Mandatory)][string]$Script,
+    [Parameter(Mandatory)][string]$Operation
   )
-  $kv = Get-KeyVaultName -ResourceGroup $ResourceGroup
-  $value = az keyvault secret show --vault-name $kv -n $Name --query value -o tsv
-  if (-not $value) { throw "Could not read Key Vault secret '$Name' from $kv." }
-  return $value
+  $vm = Get-ReportingVmName -ResourceGroup $ResourceGroup
+  $scriptFile = New-TemporaryFile
+  try {
+    Set-Content -Path $scriptFile -Value $Script -Encoding utf8NoBOM -NoNewline
+    $scriptArgument = "@$($scriptFile.FullName)"
+    $message = az vm run-command invoke -g $ResourceGroup -n $vm --command-id RunShellScript `
+      --scripts $scriptArgument --query "value[0].message" -o tsv --only-show-errors 2>&1
+    $code = $LASTEXITCODE
+  } finally {
+    Remove-Item -LiteralPath $scriptFile -Force -ErrorAction SilentlyContinue
+  }
+  $text = ($message | Out-String)
+  if ($code -ne 0 -or $text -notmatch 'ZAVA_COMMAND_SUCCEEDED') {
+    throw "$Operation failed on reporting VM $vm. VM output:`n$text"
+  }
 }
 
 function Set-KvSecret {
   param(
     [Parameter(Mandatory)][string]$ResourceGroup,
-    [Parameter(Mandatory)][string]$Name,
-    [Parameter(Mandatory)][string]$Value
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Za-z-]+$')][string]$Name,
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Value
   )
-  $kv = Get-KeyVaultName -ResourceGroup $ResourceGroup
-  az keyvault secret set --vault-name $kv -n $Name --value $Value -o none
+  $kvUri = Get-KeyVaultUri -ResourceGroup $ResourceGroup
+  $valueBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))
+  $script = @'
+set -eu
+token=$(curl -fsS -H Metadata:true 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net' | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+payload=$(ZAVA_SECRET_B64='__VALUE_B64__' python3 -c 'import base64,json,os; print(json.dumps({"value":base64.b64decode(os.environ["ZAVA_SECRET_B64"]).decode("utf-8")}))')
+for attempt in $(seq 1 18); do
+  if curl -fsS -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' --data "$payload" '__KV_URI__secrets/__SECRET_NAME__?api-version=7.4' >/dev/null 2>&1; then
+    echo ZAVA_COMMAND_SUCCEEDED
+    exit 0
+  fi
+  sleep 10
+done
+exit 1
+'@
+  $script = $script.Replace('__KV_URI__', $kvUri).Replace('__SECRET_NAME__', $Name).Replace('__VALUE_B64__', $valueBase64)
+  Invoke-VmPrivateCommand -ResourceGroup $ResourceGroup -Script $script -Operation "Setting Key Vault secret '$Name'"
+}
+
+function Copy-KvSecret {
+  param(
+    [Parameter(Mandatory)][string]$ResourceGroup,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Za-z-]+$')][string]$SourceName,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Za-z-]+$')][string]$DestinationName
+  )
+  $kvUri = Get-KeyVaultUri -ResourceGroup $ResourceGroup
+  $script = @'
+set -eu
+token=$(curl -fsS -H Metadata:true 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net' | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+source_value=''
+for attempt in $(seq 1 18); do
+  if source_value=$(curl -fsS -H "Authorization: Bearer $token" '__KV_URI__secrets/__SOURCE_NAME__?api-version=7.4' 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'); then
+    break
+  fi
+  sleep 10
+done
+test -n "$source_value"
+payload=$(ZAVA_SECRET_VALUE="$source_value" python3 -c 'import json,os; print(json.dumps({"value":os.environ["ZAVA_SECRET_VALUE"]}))')
+for attempt in $(seq 1 18); do
+  if curl -fsS -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' --data "$payload" '__KV_URI__secrets/__DESTINATION_NAME__?api-version=7.4' >/dev/null 2>&1; then
+    echo ZAVA_COMMAND_SUCCEEDED
+    exit 0
+  fi
+  sleep 10
+done
+exit 1
+'@
+  $script = $script.Replace('__KV_URI__', $kvUri).Replace('__SOURCE_NAME__', $SourceName).Replace('__DESTINATION_NAME__', $DestinationName)
+  Invoke-VmPrivateCommand -ResourceGroup $ResourceGroup -Script $script `
+    -Operation "Copying Key Vault secret '$SourceName' to '$DestinationName'"
 }
 
 function Get-AppGwName {
@@ -249,7 +317,8 @@ function Invoke-PgSql {
     [Parameter(Mandatory)][string]$ResourceGroup,
     [Parameter(Mandatory)][string]$Database,
     [string]$Sql,
-    [string]$FilePath
+    [string]$FilePath,
+    [ValidatePattern('^[0-9A-Za-z-]+$')][string]$PlaceholderSecretName
   )
   if ($Sql -and $FilePath) { throw "Invoke-PgSql accepts either -Sql or -FilePath, not both." }
   if (-not $Sql -and -not $FilePath) { throw "Invoke-PgSql requires -Sql or -FilePath." }
@@ -258,7 +327,7 @@ function Invoke-PgSql {
   $fqdn   = az postgres flexible-server show -g $ResourceGroup -n $server --query fullyQualifiedDomainName -o tsv
   if (-not $fqdn) { throw "Could not resolve the FQDN for PostgreSQL server $server." }
   $login  = Get-PgAdminLogin -ResourceGroup $ResourceGroup
-  $pw     = Get-KvSecret -ResourceGroup $ResourceGroup -Name "db-password"
+  $kvUri  = Get-KeyVaultUri -ResourceGroup $ResourceGroup
 
   if ($FilePath) {
     $resolved = if ([System.IO.Path]::IsPathRooted($FilePath)) { $FilePath } else { Join-Path $script:RepoRoot $FilePath }
@@ -268,43 +337,44 @@ function Invoke-PgSql {
     $sqlText = $Sql
   }
 
-  # Execute via Python + psycopg2. The `rdbms-connect` az CLI extension (which backs
-  # `az postgres flexible-server execute`) fails to install reliably on this host, so the old
-  # path silently no-op'd the DB faults while still paging PagerDuty. psycopg2 connects over the
-  # public endpoint with the admin credentials and runs the statement(s) with autocommit so DDL
-  # (DROP INDEX / CREATE INDEX / ANALYZE / ALTER ROLE) actually takes effect. Throws on failure
-  # so a break that did not land aborts before paging.
-  $py = @'
-import os, sys
-try:
-    import psycopg2
-except ImportError:
-    sys.stderr.write("psycopg2 is not installed in the active Python; cannot run DB chaos SQL.\n")
-    sys.exit(2)
-try:
-    conn = psycopg2.connect(host=os.environ["PG_HOST"], user=os.environ["PG_USER"],
-                            password=os.environ["PG_PASSWORD"], dbname=os.environ["PG_DB"],
-                            sslmode="require", connect_timeout=15)
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute(os.environ["PG_SQL"])
-    conn.close()
-except Exception as e:
-    sys.stderr.write("PgSql error: %s: %s\n" % (type(e).__name__, e))
-    sys.exit(1)
+  $sqlBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sqlText))
+  $placeholder = if ($PlaceholderSecretName) { $PlaceholderSecretName } else { '' }
+  $script = @'
+set -eu
+cloud-init status --wait >/dev/null
+command -v psql >/dev/null
+token=$(curl -fsS -H Metadata:true 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net' | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+get_secret() {
+  local name="$1"
+  local value
+  for attempt in $(seq 1 18); do
+    if value=$(curl -fsS -H "Authorization: Bearer $token" "__KV_URI__secrets/${name}?api-version=7.4" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'); then
+      printf '%s' "$value"
+      return 0
+    fi
+    sleep 10
+  done
+  return 1
+}
+sql_file=$(mktemp)
+trap 'rm -f "$sql_file"' EXIT
+printf '%s' '__SQL_B64__' | base64 --decode > "$sql_file"
+admin_password=$(get_secret db-password)
+if [ -n '__PLACEHOLDER_SECRET__' ]; then
+  replacement=$(get_secret '__PLACEHOLDER_SECRET__')
+  ZAVA_SQL_FILE="$sql_file" ZAVA_SQL_SECRET="$replacement" python3 -c 'import os,pathlib; p=pathlib.Path(os.environ["ZAVA_SQL_FILE"]); data=p.read_text(); escaped=os.environ["ZAVA_SQL_SECRET"].replace(chr(39), chr(39)*2); p.write_text(data.replace("__POOL_PASSWORD__", escaped))'
+fi
+PGPASSWORD="$admin_password" psql "host=__PG_HOST__ user=__PG_USER__ dbname=__PG_DB__ sslmode=require connect_timeout=15" -v ON_ERROR_STOP=1 -f "$sql_file" >/dev/null
+echo ZAVA_COMMAND_SUCCEEDED
 '@
-  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("zava-pgsql-{0}.py" -f ([guid]::NewGuid().ToString('N')))
-  Set-Content -Path $tmp -Value $py -Encoding utf8
-  try {
-    $env:PG_HOST=$fqdn; $env:PG_USER=$login; $env:PG_PASSWORD=$pw; $env:PG_DB=$Database; $env:PG_SQL=$sqlText
-    python $tmp
-    $code = $LASTEXITCODE
-  } finally {
-    Remove-Item $tmp -ErrorAction SilentlyContinue
-    Remove-Item Env:\PG_PASSWORD -ErrorAction SilentlyContinue
-    Remove-Item Env:\PG_SQL -ErrorAction SilentlyContinue
-  }
-  if ($code -ne 0) { throw "Invoke-PgSql failed against database '$Database' on $server (exit $code; see error above)." }
+  $script = $script.Replace('__KV_URI__', $kvUri).
+    Replace('__SQL_B64__', $sqlBase64).
+    Replace('__PLACEHOLDER_SECRET__', $placeholder).
+    Replace('__PG_HOST__', $fqdn).
+    Replace('__PG_USER__', $login).
+    Replace('__PG_DB__', $Database)
+  Invoke-VmPrivateCommand -ResourceGroup $ResourceGroup -Script $script `
+    -Operation "Running PostgreSQL SQL against database '$Database'"
 }
 
 function Build-And-DeployLane {

@@ -64,8 +64,8 @@ verify in the database:
    / `remaining connection slots` / connection-limit → pool exhaustion; a slow-but-200 `/quiz` with
    climbing `ms=` → missing index. This needs no DB credentials and is the primary confirmation.
 3. Optionally confirm against the database itself with a read-only query (connection recipe in the
-   knowledge base — server/login from `az postgres flexible-server list`, admin password from Key
-   Vault `db-password`, then `az postgres flexible-server execute --querytext "<SQL>"`):
+   knowledge base — run the query inside the reporting VM via `az vm run-command invoke`; the VM's
+   managed identity privately retrieves `db-password` and invokes `psql` without returning the secret):
    - **Slow quiz loading (query lane, db `zava_query`):** check the `question_bank` indexes —
      `SELECT indexname FROM pg_indexes WHERE tablename='question_bank';` and
      `SELECT relname,seq_scan,idx_scan FROM pg_stat_user_tables WHERE relname='question_bank';`.
@@ -77,8 +77,9 @@ verify in the database:
      a sane limit (`ALTER ROLE app_pool CONNECTION LIMIT <n>`).
    - **Authentication errors (secret lane):** the lane's Key Vault DB secret (`db-password-secretlane`)
      was rotated to an invalid value — confirm the auth-failure log signature; the fix is to **restore a
-     valid value INTO `db-password-secretlane`** (copy it from the baseline `db-password` secret with
-     `az keyvault secret set`) and then force the lane to re-read it by **creating a NEW revision**
+     valid value INTO `db-password-secretlane`**. Use `az vm run-command invoke` so the reporting VM
+     privately reads `db-password` and writes that value to `db-password-secretlane` with its managed
+     identity, without printing either value. Then force the lane to re-read it by **creating a NEW revision**
      (`az containerapp update --set-env-vars FORCE_ROTATE=<timestamp>`). A plain `az containerapp
      revision restart` is NOT enough — Container Apps resolve Key Vault secret references at
      revision-creation time, so a restart reuses the cached (still-invalid) value; only a new revision

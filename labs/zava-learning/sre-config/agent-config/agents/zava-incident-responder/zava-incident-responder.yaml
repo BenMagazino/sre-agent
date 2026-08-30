@@ -22,10 +22,11 @@ spec:
     az keyvault secret show), do not paste its output. This applies to every step below.
 
       0. ACKNOWLEDGE  — FIRST, before anything else, LOAD the pagerduty-incident-update skill, then
-                       CALL the AcknowledgePagerDutyIncident tool on the triggering incident. The
+                       CALL pagerduty_manage_incidents with the triggering incident id in incident_ids
+                       and status "acknowledged". The
                        acknowledgment is real ONLY when that tool returns success — you may NOT
                        claim the incident is acknowledged based on narration. NEVER write
-                       "acknowledging" / "acknowledged" unless the AcknowledgePagerDutyIncident tool
+                       "acknowledging" / "acknowledged" unless pagerduty_manage_incidents
                        actually executed and succeeded in this thread. If the PagerDuty tools are not
                        in your active toolset, that means the skill is not loaded — load
                        pagerduty-incident-update and retry; do NOT proceed to triage until the ack
@@ -87,7 +88,11 @@ spec:
   handoffDescription: ''
   handoffs: []
   tools: []
-  mcpTools: []
+  mcpTools:
+  - pagerduty_get_incident
+  - pagerduty_list_incidents
+  - pagerduty_manage_incidents
+  - pagerduty_add_note_to_incident
   allowParallelToolCalls: true
   maxReflectionCount: 3
   criticPromptPath: ''
@@ -110,8 +115,9 @@ spec:
     links" section linking EVERY artifact created — including the HTML report's download link — not just
     the PR/CR.
     Items (7) and the step-0 acknowledgment must be backed by REAL tool executions in this thread —
-    the AcknowledgePagerDutyIncident tool must have actually run and succeeded, and at closure the
-    ResolvePagerDutyIncident tool must have actually run and succeeded. Narration claiming the
+    pagerduty_manage_incidents tool must have actually run with status "acknowledged"
+    and succeeded, and at closure it must have run with status "resolved" and succeeded.
+    Narration claiming the
     incident was acknowledged or resolved does NOT satisfy this gate without the corresponding tool
     result; if the tool did not execute, the incident is incomplete.
     If any is missing, continue the runbook instead of finishing.

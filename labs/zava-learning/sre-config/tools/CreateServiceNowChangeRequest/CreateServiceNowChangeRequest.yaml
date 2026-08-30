@@ -3,9 +3,7 @@ kind: ExtendedAgentTool
 metadata:
   name: CreateServiceNowChangeRequest
 spec:
-  type: PythonTool
-  connector: ''
-  toolMode: Auto
+  type: PythonFunctionTool
   description: |-
     Create a ServiceNow Change Request to track a remediation (e.g. an Infrastructure-as-Code or
     application code change identified during an investigation). Returns the change number
@@ -15,7 +13,7 @@ spec:
   functionCode: |-
     import requests
 
-    # Injected at apply time from gitignored sre-config/.env (the PythonTool sandbox cannot read
+    # Injected at apply time from gitignored sre-config/.env (the Python sandbox cannot read
     # env vars, so credentials must be literal here). Committed source keeps @@...@@ placeholders.
     SERVICENOW_URL = "@@SERVICENOW_URL@@"
     SERVICENOW_USER = "@@SERVICENOW_USER@@"
@@ -55,9 +53,8 @@ spec:
         except Exception as e:
             return {"success": False, "error": str(e)}
   timeoutSeconds: 240
-  dependencies:
-  - requests
-  authScopes:
+  authEnabled: false
+  authScopes: []
   parameters:
   - name: short_description
     type: string

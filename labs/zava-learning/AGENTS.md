@@ -60,4 +60,4 @@ declare their scope; they do not call each other. Incident lifecycle (ack/notes/
 3. If a new symptom alert is needed, add it to `infra/modules/alerts.bicep` with a **symptom-only** name.
 4. Extend the relevant skill runbook in `sre-config/agent-config/skills/<name>/SKILL.md` if the
    new surface needs guidance — add tools to its `tools:` frontmatter list. Skills are applied
-   (with their tools) by `scripts/configure-agent.mjs` via `srectl skill apply`.
+   (with their tools) by `scripts/configure-agent.mjs` through the supported SRE Agent data-plane API.

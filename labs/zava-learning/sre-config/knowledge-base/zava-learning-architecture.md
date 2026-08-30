@@ -80,17 +80,15 @@ the edge and replica health are clean, **the database is a surface you must insp
   fail intermittently **under load** while a single request still succeeds.
 - **Credentials (Key Vault):** each lane reads its DB password from Key Vault (`db-password`,
   `db-pool-password`, and the lane-only `db-password-secretlane`). A rotated/invalid secret surfaces as
-  **authentication failures** from that lane only.
+  **authentication failures** from that lane only. The vault has public access disabled and resolves
+  through its VNet private endpoint.
 
-Inspect the DB directly with a read-only query (admin password lives in Key Vault `db-password`):
-
-```
-srv=$(az postgres flexible-server list -g @@RG@@ --query "[0].name" -o tsv)
-usr=$(az postgres flexible-server list -g @@RG@@ --query "[0].administratorLogin" -o tsv)
-pw=$(az keyvault secret show --vault-name <kv> --name db-password --query value -o tsv)
-az postgres flexible-server execute --name $srv --admin-user $usr --admin-password "$pw" \
-  --database-name <zava|zava_query> --querytext "<read-only SQL>"
-```
+Inspect the DB with a read-only query by using `az vm run-command invoke` against the
+`vm-zava-reporting-*` VM. The command running inside that VNet retrieves `db-password` with the VM's
+managed identity and Key Vault REST API, then invokes `psql`; it must never print or return the secret.
+Use the same private bridge to copy `db-password` to `db-password-secretlane` during secret-lane
+recovery. Direct workstation or SRE Agent calls to `az keyvault secret show/set` are intentionally
+blocked by the vault network policy.
 
 ## Enforcement / failure surfaces between the student and a working quiz
 

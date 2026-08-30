@@ -157,15 +157,12 @@ resource networkContributorAgent 'Microsoft.Authorization/roleAssignments@2022-0
   }
 }
 
-// Key Vault Secrets User -> lets the agent read the DB password (Key Vault `db-password`) so it can
-// run read-only psql confirmation queries (index health, role connection limits) when diagnosing a
-// database-backed quiz lane. Read-only data-plane access; secrets are redacted from reports by the
-// redaction-guard skill.
-resource kvSecretsUserAgent 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(resourceGroup().id, identityId, 'kvsecrets-agent')
+// Manage the lab's Container Apps without granting that control to the separate app runtime identity.
+resource containerAppsContributorAgent 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(resourceGroup().id, identityId, 'containerappscontrib-agent')
   scope: resourceGroup()
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '358470bc-b998-42bd-ab17-a7e34c199c0f')
     principalId: agentUami.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -181,21 +178,6 @@ resource vmContributorAgent 'Microsoft.Authorization/roleAssignments@2022-04-01'
   scope: resourceGroup()
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '9980e02c-c2be-4d73-94e8-173b1dc7cf3c')
-    principalId: agentUami.properties.principalId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// Key Vault Secrets Officer -> lets the agent remediate the secret-lane scenario autonomously by
-// rotating the expired/invalid secret back to a valid value (`az keyvault secret set`), which needs
-// Microsoft.KeyVault/vaults/secrets/setSecret/action. Secrets User (read) alone is not enough: the
-// recovery write returns Forbidden, forcing a container-app-level fallback that escalates to an OBO
-// approval prompt. Granting write here keeps the secret lane fully hands-off.
-resource kvSecretsOfficerAgent 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(resourceGroup().id, identityId, 'kvsecretsofficer-agent')
-  scope: resourceGroup()
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')
     principalId: agentUami.properties.principalId
     principalType: 'ServicePrincipal'
   }

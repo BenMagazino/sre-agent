@@ -45,7 +45,7 @@ back a revision) — those are tracked as PagerDuty incident notes. The Change R
 - Apply the `zava-redaction` standard to the `description`, `implementation_plan`, and the attached
   RCA before submitting — mask any secret, token, connection string, or learner PII as
   `[REDACTED:<CLASS>]`. The Change Request and its attachment are operator-visible records.
-- Credentials (`SERVICENOW_URL/USER/PASS`) are injected from the agent environment (Key Vault-backed);
-  never request or hardcode them.
+- Credentials (`SERVICENOW_URL/USER/PASS`) are substituted from the local gitignored `.env` only
+  while the tool manifest is applied; never request them during an incident or commit them.
 - If ServiceNow credentials are not configured, the tools return `success: false` — report that the
   Change Request could not be created and continue the incident lifecycle in PagerDuty.

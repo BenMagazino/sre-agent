@@ -1,8 +1,9 @@
-// Configure the Zava Learning SRE Agent via the public Azure MCP SRE tools (azmcp).
+// Configure the Zava Learning SRE Agent via public Azure MCP tools and supported
+// SRE Agent data-plane APIs.
 //
 // Bicep deploys the agent; THIS script applies all agent configuration:
-//   MCP connector -> skills -> PagerDuty incident connector -> response plan -> knowledge base
-// (+ ServiceNow connector/tools when SERVICENOW creds are present).
+//   MCP connectors -> tools -> skills -> agents -> PagerDuty incident platform -> response plan
+//   -> knowledge base.
 //
 // We invoke the native azmcp binary directly (not `npx`) because Node refuses to
 // execFile a .cmd shim with shell:false, and we must pass multi-line skill/runbook
@@ -10,7 +11,7 @@
 //
 // Usage:  node scripts/configure-agent.mjs
 // Env/args: AGENT, RESOURCE_GROUP, AZURE_SUBSCRIPTION_ID (else read from the values below).
-// Secrets are read from sre-config/.env (gitignored): PAGERDUTY_API_TOKEN, PAGERDUTY_SUBDOMAIN,
+// Secrets are read from sre-config/.env (gitignored): PAGERDUTY_API_TOKEN,
 //   GITHUB_REPO, SERVICENOW_URL/USER/PASS.
 
 import { execFileSync } from "node:child_process";
@@ -61,17 +62,7 @@ function findAzmcp() {
 }
 const AZMCP = findAzmcp();
 
-// srectl (the full SRE Agent CLI, installed as a dotnet global tool) applies skills with
-// their structured `tools` list — azmcp `skills create` cannot. See applySkillsWithSrectl.
-function findSrectl() {
-  if (process.env.SRECTL_EXE && fs.existsSync(process.env.SRECTL_EXE)) return process.env.SRECTL_EXE;
-  const exe = os.platform() === "win32" ? "srectl.exe" : "srectl";
-  const dotnetTool = path.join(os.homedir(), ".dotnet", "tools", exe);
-  return fs.existsSync(dotnetTool) ? dotnetTool : exe;
-}
-const SRECTL = findSrectl();
 console.log(`azmcp: ${AZMCP}`);
-console.log(`srectl: ${SRECTL}`);
 console.log(`target: ${AGENT}  rg=${RG}\n`);
 
 // ---- helper -------------------------------------------------------------
@@ -126,7 +117,7 @@ if (APPI_APPID) console.log(`appinsights: ${APPI_NAME} (${APPI_APPID})`);
 if (!LAW_GUID || !APPI_APPID) console.log("(WARNING: some resource IDs unresolved; knowledge placeholders will be blank)");
 
 // ServiceNow creds are injected into staged tool copies at apply time (never committed): the
-// PythonTool sandbox cannot read env/.env, so the creds must be literal in functionCode.
+// Python function-tool sandbox cannot read env/.env, so the creds must be literal in functionCode.
 const sub = (s) => s
   .split("@@RG@@").join(RG)
   .split("@@REPO@@").join(REPO)
@@ -140,19 +131,163 @@ const sub = (s) => s
   .split("@@SERVICENOW_USER@@").join(SN_USER)
   .split("@@SERVICENOW_PASS@@").join(SN_PASS);
 
-// ---- tools + skills + agent via srectl ----------------------------------
-// azmcp `sreagent skills create` cannot set a skill's structured `tools` list (only
-// name/description/content), so the portal shows no tools selected. srectl applies
-// SKILL.md frontmatter (including `tools:`) and ExtendedAgentTool YAMLs to the same store
-// (/api/v2/extendedAgent/*). We register custom PythonTools FIRST so skills that reference
-// them (e.g. servicenow-change-management) resolve, then apply each skill, then the custom
-// ExtendedAgent (whose allowedSkills must resolve against the just-applied skills). Sources:
-//   sre-config/tools/<name>/<name>.yaml             (ExtendedAgentTool PythonTools)
-//   sre-config/agent-config/skills/<name>/SKILL.md  (with @@RG@@/@@REPO@@ placeholders)
-//   sre-config/agent-config/agents/<name>/<name>.yaml  (ExtendedAgent; @@RG@@/@@REPO@@)
-// We stage substituted copies in a temp workspace and temporarily point srectl's global
-// config (~/.sreagent/config.json) at this agent's data-plane endpoint (backed up, restored).
-function applyToolsSkillsAndAgentsWithSrectl() {
+// ---- tools + skills + agents via the supported data-plane API ------------
+// azmcp cannot express structured skill tool lists or Python function tools. Use the
+// same authenticated data-plane routes as the SRE Agent portal instead of the unreleased
+// srectl CLI. Tools are registered first so skill references resolve; agents are last so
+// their allowedSkills references resolve.
+function parseScalar(value) {
+  const text = value.trim();
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try { return JSON.parse(text); } catch {}
+  }
+  if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1).replaceAll("''", "'");
+  return text;
+}
+
+function readBlockScalar(lines, key) {
+  const index = lines.findIndex((line) => new RegExp(`^  ${key}:\\s*\\|[-+]?\\s*$`).test(line));
+  if (index < 0) throw new Error(`Missing ${key} block in Python tool manifest.`);
+  const result = [];
+  for (let i = index + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() && !line.startsWith("    ")) break;
+    result.push(line.startsWith("    ") ? line.slice(4) : "");
+  }
+  return result.join("\n");
+}
+
+function parsePythonFunctionTool(raw, expectedName) {
+  const lines = raw.split(/\r?\n/);
+  const manifestName = parseScalar(lines.find((line) => /^  name:\s*/.test(line))?.replace(/^  name:\s*/, "") || "");
+  if (!manifestName || manifestName !== expectedName) {
+    throw new Error(`Tool manifest name does not match directory: ${expectedName}.`);
+  }
+
+  const type = parseScalar(lines.find((line) => /^  type:\s*/.test(line))?.replace(/^  type:\s*/, "") || "");
+  if (type !== "PythonFunctionTool") {
+    throw new Error(`Tool ${expectedName} must use type PythonFunctionTool.`);
+  }
+
+  const timeoutText = lines.find((line) => /^  timeoutSeconds:\s*/.test(line))?.replace(/^  timeoutSeconds:\s*/, "") || "";
+  const timeoutSeconds = Number(timeoutText);
+  if (!Number.isFinite(timeoutSeconds)) throw new Error(`Tool ${expectedName} has an invalid timeoutSeconds.`);
+
+  const parameters = [];
+  let current = null;
+  let inParameters = false;
+  for (const line of lines) {
+    if (/^  parameters:\s*$/.test(line)) { inParameters = true; continue; }
+    if (!inParameters) continue;
+    const start = line.match(/^  - name:\s*(.*)$/);
+    if (start) {
+      if (current) parameters.push(current);
+      current = { name: parseScalar(start[1]) };
+      continue;
+    }
+    const field = line.match(/^    (type|description|required):\s*(.*)$/);
+    if (field && current) {
+      current[field[1]] = field[1] === "required"
+        ? field[2].trim().toLowerCase() === "true"
+        : parseScalar(field[2]);
+    }
+  }
+  if (current) parameters.push(current);
+
+  return {
+    type: "PythonFunctionTool",
+    description: readBlockScalar(lines, "description"),
+    functionCode: readBlockScalar(lines, "functionCode"),
+    timeoutSeconds,
+    parameters,
+    authEnabled: false,
+    authScopes: [],
+  };
+}
+
+function parseSkillMarkdown(raw, expectedName) {
+  const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
+  if (!match) throw new Error(`Skill ${expectedName} has no YAML frontmatter.`);
+  const frontmatter = match[1].split(/\r?\n/);
+  const name = parseScalar(frontmatter.find((line) => /^name:\s*/.test(line))?.replace(/^name:\s*/, "") || "");
+  if (name !== expectedName) throw new Error(`Skill name does not match directory: ${expectedName}.`);
+  const description = parseScalar(frontmatter.find((line) => /^description:\s*/.test(line))?.replace(/^description:\s*/, "") || "");
+  const tools = [];
+  let inTools = false;
+  for (const line of frontmatter) {
+    if (/^tools:\s*$/.test(line)) { inTools = true; continue; }
+    if (!inTools) continue;
+    const item = line.match(/^  -\s+(.+)$/);
+    if (item) tools.push(parseScalar(item[1]));
+    else if (line.trim() && !line.startsWith(" ")) break;
+  }
+  assertBareToolNames(tools, `Skill ${expectedName}`);
+  return { name, description, tools, skillContent: raw, additionalFiles: [] };
+}
+
+function assertBareToolNames(tools, owner) {
+  const qualified = tools.filter((tool) => typeof tool === "string" && tool.includes("/"));
+  if (qualified.length > 0) {
+    throw new Error(`${owner} must use bare registered tool names, not connector-qualified names: ${qualified.join(", ")}.`);
+  }
+}
+
+function parseYamlValue(value) {
+  const text = value.trim();
+  if (text === "true" || text === "false") return text === "true";
+  if (text === "null" || text === "~") return null;
+  if (text === "[]") return [];
+  if (/^-?(?:\d+|\d*\.\d+)$/.test(text)) return Number(text);
+  return parseScalar(text);
+}
+
+function parseExtendedAgent(raw, expectedName) {
+  const lines = raw.split(/\r?\n/);
+  const manifestName = parseScalar(lines.find((line) => /^  name:\s*/.test(line))?.replace(/^  name:\s*/, "") || "");
+  if (!manifestName || manifestName !== expectedName) {
+    throw new Error(`Agent manifest name does not match directory: ${expectedName}.`);
+  }
+
+  const properties = {};
+  for (let i = lines.findIndex((line) => /^spec:\s*$/.test(line)) + 1; i < lines.length; i++) {
+    const field = lines[i].match(/^  ([A-Za-z][A-Za-z0-9]*):\s*(.*)$/);
+    if (!field) continue;
+    const [, key, rawValue] = field;
+    if (/^\|[-+]?$/.test(rawValue.trim())) {
+      properties[key] = readBlockScalar(lines, key);
+      continue;
+    }
+    if (rawValue.trim()) {
+      properties[key] = parseYamlValue(rawValue);
+      continue;
+    }
+
+    const items = [];
+    let next = i + 1;
+    while (next < lines.length) {
+      const item = lines[next].match(/^  -\s+(.+)$/);
+      if (!item) break;
+      items.push(parseYamlValue(item[1]));
+      next++;
+    }
+    properties[key] = items;
+    i = next - 1;
+  }
+  assertBareToolNames(Array.isArray(properties.mcpTools) ? properties.mcpTools : [], `Agent ${expectedName}`);
+  return properties;
+}
+
+async function putExtendedEntity(token, kind, name, type, properties) {
+  const endpoint = agentEndpoint.replace(/\/+$/, "");
+  const response = await fetch(`${endpoint}/api/v2/extendedAgent/${kind}/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name, type, tags: [], properties }),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status} applying ${kind}/${name}.`);
+}
+
+async function applyToolsSkillsAndAgents() {
   const toolSrc = path.join(repoRoot, "sre-config", "tools");
   const skillSrc = path.join(repoRoot, "sre-config", "agent-config", "skills");
   const agentSrc = path.join(repoRoot, "sre-config", "agent-config", "agents");
@@ -177,48 +312,27 @@ function applyToolsSkillsAndAgentsWithSrectl() {
   if (tools.length === 0 && skills.length === 0 && agents.length === 0) { console.log("-> tools/skills/agents ... none found, skipped"); return; }
   if (!agentEndpoint) { console.log("-> tools/skills/agents ... skipped (agent data-plane endpoint not resolved)"); return; }
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zava-srectl-"));
+  if (!SN_URL || !SN_USER || !SN_PASS) {
+    console.log("-> ServiceNow credentials incomplete; tools will be registered but return a configuration error when called.");
+  }
+  const token = azToken(DATAPLANE_SCOPE);
   for (const name of tools) {
-    const dst = path.join(tmp, "tools", name);
-    fs.mkdirSync(dst, { recursive: true });
-    fs.writeFileSync(path.join(dst, `${name}.yaml`), sub(fs.readFileSync(path.join(toolSrc, name, `${name}.yaml`), "utf8")));
+    process.stdout.write(`-> tool ${name} (data plane) ... `);
+    const raw = sub(fs.readFileSync(path.join(toolSrc, name, `${name}.yaml`), "utf8"));
+    await putExtendedEntity(token, "tools", name, "ExtendedAgentTool", parsePythonFunctionTool(raw, name));
+    console.log("applied");
   }
   for (const name of skills) {
-    const dst = path.join(tmp, "skills", name);
-    fs.mkdirSync(dst, { recursive: true });
-    fs.writeFileSync(path.join(dst, "SKILL.md"), sub(fs.readFileSync(path.join(skillSrc, name, "SKILL.md"), "utf8")));
+    process.stdout.write(`-> skill ${name} (data plane) ... `);
+    const raw = sub(fs.readFileSync(path.join(skillSrc, name, "SKILL.md"), "utf8"));
+    await putExtendedEntity(token, "skills", name, "Skill", parseSkillMarkdown(raw, name));
+    console.log("applied");
   }
   for (const name of agents) {
-    const dst = path.join(tmp, "agents", name);
-    fs.mkdirSync(dst, { recursive: true });
-    fs.writeFileSync(path.join(dst, `${name}.yaml`), sub(fs.readFileSync(path.join(agentSrc, name, `${name}.yaml`), "utf8")));
-  }
-
-  const cfgPath = path.join(os.homedir(), ".sreagent", "config.json");
-  const backup = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, "utf8") : null;
-  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-  const now = new Date().toISOString();
-  fs.writeFileSync(cfgPath, JSON.stringify({ resource_url: agentEndpoint, auth_required: true, last_updated: now, created_at: now }, null, 2));
-
-  const applyOne = (kind, name) => {
-    process.stdout.write(`-> ${kind} ${name} (srectl) ... `);
-    try {
-      execFileSync(SRECTL, [kind, "apply", "--name", name, "--quiet"], { cwd: tmp, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-      console.log("applied");
-    } catch (e) {
-      console.log("FAILED");
-      console.log(((e.stdout || "") + (e.stderr || "") + (e.message || "")).split(/\r?\n/).slice(0, 8).join("\n"));
-    }
-  };
-
-  try {
-    for (const name of tools) applyOne("tool", name);
-    for (const name of skills) applyOne("skill", name);
-    // Agents last: their allowedSkills must resolve against skills applied just above.
-    for (const name of agents) applyOne("agent", name);
-  } finally {
-    if (backup !== null) fs.writeFileSync(cfgPath, backup); else fs.rmSync(cfgPath, { force: true });
-    fs.rmSync(tmp, { recursive: true, force: true });
+    process.stdout.write(`-> agent ${name} (data plane) ... `);
+    const raw = sub(fs.readFileSync(path.join(agentSrc, name, `${name}.yaml`), "utf8"));
+    await putExtendedEntity(token, "agents", name, "ExtendedAgent", parseExtendedAgent(raw, name));
+    console.log("applied");
   }
 }
 
@@ -229,13 +343,16 @@ function applyToolsSkillsAndAgentsWithSrectl() {
 // so we apply these two pieces declaratively over ARM instead.
 const API_VERSION = "2025-05-01-preview";
 const ARM = "https://management.azure.com";
-const DATAPLANE_AUDIENCE = "https://azuresre.ai";
+const DATAPLANE_SCOPE = "59f0a04a-b322-4310-adc9-39ac41e9631e/.default";
 const AZ = os.platform() === "win32" ? "az.cmd" : "az";
 const AGENT_URL = `${ARM}/subscriptions/${SUB}/resourceGroups/${RG}/providers/Microsoft.App/agents/${AGENT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function azToken(resource) {
-  return execFileSync(AZ, ["account", "get-access-token", "--resource", resource, "--query", "accessToken", "-o", "tsv"],
+function azToken(audience) {
+  const tokenArgs = audience.endsWith("/.default")
+    ? ["--scope", audience]
+    : ["--resource", audience];
+  return execFileSync(AZ, ["account", "get-access-token", ...tokenArgs, "--query", "accessToken", "-o", "tsv"],
     { encoding: "utf8", shell: os.platform() === "win32" }).trim();
 }
 async function arm(method, urlNoApi, body) {
@@ -248,50 +365,154 @@ async function arm(method, urlNoApi, body) {
   return { ok: r.ok, status: r.status, text };
 }
 
-// Resolve the PagerDuty "on behalf of" user email used for the From header on write
-// actions. Prefer an explicit env value; otherwise look up the account's first user
-// (typically the owner) via the PagerDuty REST API.
+// Resolve the PagerDuty "on behalf of" user email used for incident-platform write
+// actions. Prefer an explicit env value; otherwise look up the API token's user.
 async function resolvePagerDutyOboUser() {
   const explicit = (process.env.PAGERDUTY_OBO_USER || process.env.PAGERDUTY_FROM_EMAIL || "").trim();
   if (explicit) return explicit;
   const token = process.env.PAGERDUTY_API_TOKEN;
   if (!token) return null;
   try {
-    const r = await fetch("https://api.pagerduty.com/users?limit=1", {
+    const r = await fetch("https://api.pagerduty.com/users/me", {
       headers: { Authorization: `Token token=${token}`, Accept: "application/vnd.pagerduty+json;version=2" },
     });
     if (!r.ok) return null;
-    return (await r.json())?.users?.[0]?.email ?? null;
+    return (await r.json())?.user?.email ?? null;
   } catch {
     return null;
   }
 }
 
-// Resolve the agent's data-plane endpoint once; used by srectl (skills) and the
-// PagerDuty platform-sync wait below.
+// Resolve the agent's data-plane endpoint once; used by direct entity application and
+// the PagerDuty platform-sync wait below.
 let agentEndpoint = null;
 try {
   const r = await arm("GET", AGENT_URL);
   agentEndpoint = JSON.parse(r.text)?.properties?.agentEndpoint ?? null;
 } catch {}
 
+async function applyMcpConnector(name, endpoint, requestHeaders, selectedTools) {
+  if (!agentEndpoint) {
+    console.log(`-> connector ${name} ... skipped (agent data-plane endpoint not resolved)`);
+    return false;
+  }
+
+  const extendedProperties = {
+    type: "http",
+    endpoint,
+    authType: "CustomHeaders",
+    ...requestHeaders,
+    selectedTools,
+    toolsVisibleToMetaAgent: selectedTools,
+  };
+  const properties = {
+    dataConnectorType: "Mcp",
+    dataSource: new URL(endpoint).origin,
+    identity: "",
+    endpoint,
+    source: "Agent",
+    extendedProperties,
+  };
+  const body = { name, type: "AgentConnector", tags: [], properties };
+
+  process.stdout.write(`-> connector ${name} (ARM) ... `);
+  const armResult = await arm("PUT", `${AGENT_URL}/connectors/${encodeURIComponent(name)}`, { properties });
+  if (armResult.ok) {
+    console.log(`status ${armResult.status}`);
+  } else {
+    console.log(`status ${armResult.status}; retrying through data plane`);
+    const token = azToken(DATAPLANE_SCOPE);
+    const response = await fetch(
+      `${agentEndpoint.replace(/\/+$/, "")}/api/v2/extendedAgent/connectors/${encodeURIComponent(name)}`,
+      {
+        method: "PUT",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+    if (!response.ok) {
+      console.log(`-> connector ${name} (data plane) ... FAILED ${response.status}`);
+      return false;
+    }
+    console.log(`-> connector ${name} (data plane) ... status ${response.status}`);
+  }
+
+  const token = azToken(DATAPLANE_SCOPE);
+  const test = await fetch(
+    `${agentEndpoint.replace(/\/+$/, "")}/api/v2/extendedAgent/connectors/${encodeURIComponent(name)}/testconnection`,
+    {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  const result = await test.json().catch(() => ({}));
+  if (!test.ok || !result.success) {
+    const secretValues = Object.values(requestHeaders);
+    let error = String(result.errorMessage || result.message || `HTTP ${test.status}`);
+    for (const secret of secretValues) error = error.replaceAll(String(secret), "[REDACTED]");
+    console.log(`-> connector ${name} test ... FAILED: ${error.slice(-600)}`);
+    return false;
+  }
+  console.log(`-> connector ${name} test ... connected (${result.totalCount ?? 0} tools discovered)`);
+  return true;
+}
+
+async function uploadKnowledge(name, file) {
+  if (!agentEndpoint) {
+    console.log(`-> knowledge ${name} ... skipped (agent data-plane endpoint not resolved)`);
+    return false;
+  }
+
+  const content = sub(fs.readFileSync(file, "utf8"));
+  const form = new FormData();
+  form.append("triggerIndexing", "true");
+  form.append("files", new Blob([content], { type: "text/markdown" }), `${name}.md`);
+  const token = azToken(DATAPLANE_SCOPE);
+  const response = await fetch(`${agentEndpoint.replace(/\/+$/, "")}/api/v1/AgentMemory/upload`, {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: form,
+  });
+  console.log(`-> knowledge ${name} (data plane) ... ${response.ok ? `status ${response.status}` : `FAILED ${response.status}`}`);
+  return response.ok;
+}
+
+const MICROSOFT_LEARN_TOOLS = [
+  "microsoft_docs_search",
+  "microsoft_code_sample_search",
+  "microsoft_docs_fetch",
+];
+const PAGERDUTY_MCP_TOOLS = [
+  "pagerduty_get_incident",
+  "pagerduty_list_incidents",
+  "pagerduty_manage_incidents",
+  "pagerduty_add_note_to_incident",
+];
+
 // ---- 1. Microsoft Learn MCP connector -----------------------------------
-run("connector microsoft-learn", ["sreagent", "connectors", "create_mcp", ...base,
-  "--name", "microsoft-learn", "--type", "http", "--endpoint", "https://learn.microsoft.com/api/mcp"]);
+await applyMcpConnector(
+  "microsoft-learn",
+  "https://learn.microsoft.com/api/mcp",
+  {},
+  MICROSOFT_LEARN_TOOLS,
+);
 
 // ---- 2. Custom tools + skills + agent (with structured tools) -----------
-applyToolsSkillsAndAgentsWithSrectl();
+await applyToolsSkillsAndAgents();
 
-// ---- 3. PagerDuty: incident connector + incident-management platform ------
-// setup_pagerduty creates the "pagerduty" MCP connector used by the
-// pagerduty_incident_management skill (ack/note/resolve). The agent's incident
-// platform (type/connectionKey) is a top-level ARM property, set separately so
-// the runtime scans PagerDuty and accepts PagerDuty incident filters.
+// ---- 3. PagerDuty: MCP connector + incident-management platform ----------
+// PagerDuty's current remote MCP server uses the global endpoint and the API-key
+// header scheme "Token token=...", not the legacy tenant /mcp URL or Bearer auth.
+// The agent's incident platform (type/connectionKey) remains a top-level ARM
+// property so the runtime scans PagerDuty and accepts PagerDuty incident filters.
 if (process.env.PAGERDUTY_API_TOKEN) {
-  const args = ["sreagent", "incidents", "setup_pagerduty", ...base,
-    "--name", "pagerduty", "--api-key-env", "PAGERDUTY_API_TOKEN"];
-  if (process.env.PAGERDUTY_SUBDOMAIN) args.push("--subdomain", process.env.PAGERDUTY_SUBDOMAIN);
-  run("pagerduty connector", args);
+  await applyMcpConnector(
+    "pagerduty",
+    "https://mcp.pagerduty.com/mcp",
+    { Authorization: `Token token=${process.env.PAGERDUTY_API_TOKEN}` },
+    PAGERDUTY_MCP_TOOLS,
+  );
 
   process.stdout.write("-> pagerduty incident platform (ARM) ... ");
   // Write actions (acknowledge/resolve/add-note) require PagerDuty's "From" header,
@@ -301,6 +522,12 @@ if (process.env.PAGERDUTY_API_TOKEN) {
   const oboUser = await resolvePagerDutyOboUser();
   if (oboUser) console.log(`(obo user: ${oboUser})`);
   else console.log("(WARNING: no PagerDuty obo user resolved; write actions will fail)");
+  let synced = false;
+  try {
+    const r = await fetch(`${agentEndpoint}/api/v1/incidentplayground/incidentPlatformType`,
+      { headers: { Authorization: "Bearer " + azToken(DATAPLANE_SCOPE) } });
+    synced = (await r.json())?.incidentPlatformType === "PagerDuty";
+  } catch {}
   const imConfig = {
     type: "PagerDuty",
     connectionName: "pagerduty",
@@ -319,7 +546,6 @@ if (process.env.PAGERDUTY_API_TOKEN) {
   // asynchronously; the incident-filter PUT is rejected until it reports PagerDuty.
   process.stdout.write("-> waiting for runtime to sync incident platform ");
   const endpoint = agentEndpoint;
-  let synced = false;
   for (let i = 0; i < 30 && !synced; i++) {
     try {
       const r = await fetch(`${endpoint}/api/v1/incidentplayground/incidentPlatformType`,
@@ -359,8 +585,7 @@ console.log(fRes.ok ? `status ${fRes.status}` : `FAILED ${fRes.status}\n${fRes.t
 // ---- 5. Knowledge base --------------------------------------------------
 const kbFile = path.join(repoRoot, "sre-config", "knowledge-base", "zava-learning-architecture.md");
 if (fs.existsSync(kbFile)) {
-  run("knowledge zava-learning-architecture", ["sreagent", "docs", "memories_add", ...base,
-    "--name", "zava-learning-architecture", "--content", sub(fs.readFileSync(kbFile, "utf8"))]);
+  await uploadKnowledge("zava-learning-architecture", kbFile);
 }
 
 // Reporting standard + report skeleton — retrieved by the reporting skills (rca-analysis,
@@ -373,14 +598,13 @@ for (const [name, rel] of [
 ]) {
   const f = path.join(repoRoot, rel);
   if (fs.existsSync(f)) {
-    run(`knowledge ${name}`, ["sreagent", "docs", "memories_add", ...base,
-      "--name", name, "--content", sub(fs.readFileSync(f, "utf8"))]);
+    await uploadKnowledge(name, f);
   }
 }
 
 // ---- 6. Knowledge already applied above. ServiceNow integration is change-management
 // only: it is delivered through the CreateServiceNowChangeRequest / UploadServiceNowAttachment
-// PythonTools (applied in step 2, owned by the servicenow-change-management skill). The PythonTool
+// Python function tools (applied in step 2, owned by the servicenow-change-management skill). The Python
 // sandbox cannot read env vars, so SERVICENOW_URL/USER/PASS are injected as literals into the tool
 // functionCode at apply time by sub() from the gitignored sre-config/.env (committed source keeps
 // @@SERVICENOW_*@@ placeholders). We deliberately do NOT create a ServiceNow *incident* connector
@@ -406,7 +630,7 @@ async function applyScheduledTasks() {
   const epBase = agentEndpoint.replace(/\/+$/, "");
   const liveNames = new Set();
   try {
-    const token = azToken(DATAPLANE_AUDIENCE);
+    const token = azToken(DATAPLANE_SCOPE);
     const r = await fetch(`${epBase}/api/v1/scheduledtasks`, { headers: { Authorization: `Bearer ${token}` } });
     if (r.ok) {
       const list = await r.json();

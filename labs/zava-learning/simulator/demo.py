@@ -47,7 +47,12 @@ from rich.live import Live  # noqa: E402
 from rich.text import Text  # noqa: E402
 from rich import box  # noqa: E402
 
-console = Console()
+if os.name == "nt":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+console = Console(legacy_windows=False)
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 CONFIG_PATH = HERE / "config.json"
@@ -473,12 +478,9 @@ def get_pagerduty_incident(pd: dict, incident_id: str):
     return None
 
 
-def poll_agent_thread(keyword: str, since: datetime) -> bool:
-    """True if the SRE Agent has a recent thread matching keyword (best effort)."""
-    out = _az("srectl thread list --quiet")
-    if not out:
-        return False
-    return keyword.lower() in out.lower()
+def poll_agent_thread(cfg: dict, since: datetime, expected_title: str | None = None) -> bool:
+    """True if the SRE Agent data plane has a matching recent incident thread."""
+    return bool(resolve_incident_thread(cfg, since, expected_title=expected_title))
 
 
 # ── SRE Agent thread deep-linking ───────────────────────────────────
@@ -508,7 +510,8 @@ def _agent_dataplane_endpoint(cfg: dict):
 
 
 def _dataplane_token():
-    out = _az("az account get-access-token --scope https://azuresre.dev/.default "
+    out = _az("az account get-access-token "
+              "--scope 59f0a04a-b322-4310-adc9-39ac41e9631e/.default "
               "--query accessToken -o tsv")
     return out.strip() if out else None
 
@@ -1030,6 +1033,14 @@ def monitor(cfg: dict, sc: dict, auto_fix: bool):
                     alert_fired = True
                     timeline.add("Outage detected by monitoring — on-call has been alerted.", "yellow")
 
+            # In dev stand-in mode the synthetic journey itself is the detector. Do not wait for
+            # an Azure Monitor signal that edge blackholes cannot emit, or for optional PagerDuty
+            # credentials, before applying the requested automatic remediation.
+            if auto_fix and impacted_seen and not alert_fired \
+                    and not cfg["pagerduty"].get("api_token"):
+                alert_fired = True
+                timeline.add("Synthetic journey detected the outage.", "yellow")
+
             # Detection signal #2: PagerDuty incident lifecycle. For nsg/appgw the chaos synthetic
             # monitor pages PagerDuty directly, so poll it INDEPENDENTLY of the Azure Monitor alert.
             # Once we know the incident we refresh it by id to watch the agent work it:
@@ -1081,7 +1092,7 @@ def monitor(cfg: dict, sc: dict, auto_fix: bool):
                     and not cfg["pagerduty"].get("api_token") \
                     and (now - last_agent).total_seconds() >= 20:
                 last_agent = now
-                if poll_agent_thread(sc["agent"], sim_start):
+                if poll_agent_thread(cfg, sim_start, sc.get("pd_title")):
                     agent_seen = True
                     timeline.add("SRE Agent picked up the incident and is investigating.", "green")
                     if thread_url is None:
@@ -1178,8 +1189,8 @@ def _report(sc, alert_fired, pd_created, agent_seen, recovered, agent_resolved,
         console.print("[bold green]✔ Demo successful — the SRE Agent diagnosed, remediated, and "
                       "resolved the incident (PagerDuty closed).[/]")
     elif success:
-        console.print("[green]✔ Service recovered (dev stand-in mode — no live SRE Agent / "
-                      "PagerDuty in this run).[/]")
+        console.print("[green]✔ Service recovered (dev stand-in mode — automated remediation "
+                      "substituted for the live SRE Agent).[/]")
     elif require_agent and recovered and not agent_resolved:
         console.print("[yellow]⚠ Service recovered, but the SRE Agent has not resolved the "
                       "PagerDuty incident — NOT marking this demo successful. Check the agent "
@@ -1190,15 +1201,28 @@ def _report(sc, alert_fired, pd_created, agent_seen, recovered, agent_resolved,
 
 
 # ── Preflight + menu ────────────────────────────────────────────────
-def preflight(cfg: dict) -> bool:
+def preflight(cfg: dict, scenario: str | None = None) -> bool:
     console.print("[bold]Pre-flight checks[/]")
     ok = True
-    if not cfg.get("appgw_url"):
-        console.print("  [red]✗ No public endpoint configured (set ZAVA_APPGW_URL or run post-provision).[/]")
-        ok = False
+    requires_web = scenario is None or SCENARIOS[scenario].get("web_health", True)
+    if requires_web:
+        if not cfg.get("appgw_url"):
+            console.print("  [red]✗ No public endpoint configured (set ZAVA_APPGW_URL or run post-provision).[/]")
+            ok = False
+        else:
+            up, code, _ = probe(cfg["appgw_url"], "/")
+            console.print(f"  {'✅' if up else '⚠️ '} portal endpoint {cfg['appgw_url']} (HTTP {code})")
     else:
-        up, code, _ = probe(cfg["appgw_url"], "/")
-        console.print(f"  {'✅' if up else '⚠️ '} portal endpoint {cfg['appgw_url']} (HTTP {code})")
+        rg = cfg.get("resource_group")
+        vm = _az(
+            f'az vm list -g "{rg}" '
+            '--query "[?starts_with(name, \'vm-zava-reporting-\')].name | [0]" -o tsv'
+        ) if rg else None
+        if not vm or not vm.strip():
+            console.print("  [red]✗ Reporting-worker VM not found for this scenario.[/]")
+            ok = False
+        else:
+            console.print(f"  ✅ reporting-worker VM {vm.strip()}")
     if _az("az account show") is None:
         console.print("  [red]✗ Not logged into Azure CLI (run: az login).[/]")
         ok = False
@@ -1515,7 +1539,7 @@ def run_lane_standalone(key: str, cfg: dict, auto_fix: bool) -> None:
     console.clear()
     console.print(f"[dim]Logging this lab to {log_path}[/]\n")
     try:
-        if not preflight(cfg):
+        if not preflight(cfg, key):
             console.print("\n[red]Pre-flight failed — see the issues above.[/]")
             _log("preflight failed")
         else:

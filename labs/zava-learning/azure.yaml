@@ -6,6 +6,12 @@ infra:
   provider: bicep
   path: infra
   module: main
+hooks:
+  postdeploy:
+    shell: pwsh
+    run: ./scripts/post-provision.ps1 -ResourceGroup "$env:AZURE_RESOURCE_GROUP"
+    interactive: true
+    continueOnError: false
 services:
   learner-portal:
     project: ./src/learner-portal
