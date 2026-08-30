@@ -27,6 +27,8 @@ write_files:
       set -u
       EXPORT_DIR=/data/exports
       mkdir -p "$EXPORT_DIR" 2>/dev/null
+      # Remove any non-export files (e.g. backlog.bin) that may fill the small data disk.
+      find "$EXPORT_DIR" -maxdepth 1 -type f ! -name 'grades-*.csv' -delete 2>/dev/null
       TS=$(date +%Y%m%d-%H%M%S)
       OUT="$EXPORT_DIR/grades-$TS.csv"
       ERRFILE=$(mktemp)
