@@ -46,14 +46,19 @@ app.use((req, res, next) => {
 
 // >>> v1.1: tamper-evident quiz integrity receipts.
 // Stamp every quiz response with a cryptographic integrity receipt so downloaded quizzes
-// can be verified offline. Implemented as a SYNCHRONOUS KDF on the request path — which
-// blocks the event loop and turns a fast quiz load into a multi-hundred-ms request.
+// can be verified offline. Uses the ASYNC pbkdf2 to avoid blocking the Node.js event loop.
+// (Fixed: the original v1.1 used synchronous pbkdf2Sync with 1.2M iterations, which blocked
+// the event loop for ~4.7s per request — incident #13, 2026-08-30.)
 app.use((req, res, next) => {
   if (req.method === "GET" && req.path.startsWith("/quiz/")) {
     const payload = `${req.path}|${Date.now()}`;
-    res.set("x-quiz-integrity", crypto.pbkdf2Sync(payload, "zava-quiz-integrity", 1200000, 64, "sha512").toString("hex"));
+    crypto.pbkdf2(payload, "zava-quiz-integrity", 1200000, 64, "sha512", (err, key) => {
+      if (!err) res.set("x-quiz-integrity", key.toString("hex"));
+      next();
+    });
+  } else {
+    next();
   }
-  next();
 });
 // <<< v1.1
 
