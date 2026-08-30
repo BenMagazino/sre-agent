@@ -13,7 +13,7 @@
     "assessmentMinReplicas": { "value": 1 },
     "assessmentMaxReplicas": { "value": 3 },
 
-    "injectLegacyDenyNsgLane": { "value": false },
+    "injectLegacyDenyNsgLane": { "value": true },
     "seedAuditFindings": { "value": true },
     "appgwLaneProbePath": { "value": "/health" },
     "appLaneMinReplicas": { "value": 1 },
