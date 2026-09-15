@@ -135,6 +135,40 @@ app.post("/quiz/:courseId/submit", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[${SERVICE}] listening on :${PORT}`);
+// Startup DB-credential validation — catches authentication failures (e.g. a
+// rotated Key Vault secret with an invalid value) at boot rather than waiting
+// for user traffic to fail.  Logs a prominent error so operators and alerts
+// can react before students hit HTTP 500s.
+async function validateDbCredentials() {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query("SELECT 1");
+    console.log(
+      `[${SERVICE}] credential check passed — connected as '${pool.options.user || process.env.PGUSER}' ` +
+      `to ${pool.options.host || process.env.PGHOST}/${pool.options.database || process.env.PGDATABASE}`
+    );
+  } catch (err) {
+    const msg = String(err.message || err);
+    // PostgreSQL error code 28P01 = invalid_password
+    const isAuthFailure = msg.includes("password authentication failed") || (err.code === "28P01");
+    if (isAuthFailure) {
+      console.error(
+        `[${SERVICE}] DB CREDENTIAL ERROR: ${msg}. ` +
+        `The PGPASSWORD (sourced from Key Vault) is invalid. ` +
+        `Restore the correct value to the Key Vault secret and force a new revision ` +
+        `(az containerapp update --set-env-vars FORCE_ROTATE=<timestamp>).`
+      );
+    } else {
+      console.error(`[${SERVICE}] credential check failed: ${msg}`);
+    }
+  } finally {
+    if (client) client.release();
+  }
+}
+
+validateDbCredentials().then(() => {
+  app.listen(PORT, () => {
+    console.log(`[${SERVICE}] listening on :${PORT}`);
+  });
 });
