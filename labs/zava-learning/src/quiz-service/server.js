@@ -135,6 +135,50 @@ app.post("/quiz/:courseId/submit", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[${SERVICE}] listening on :${PORT}`);
+// Startup connection-limit validation — checks that the connecting DB role's
+// rolconnlimit is not set below the application's pool max. A rolconnlimit of
+// 1 (or any value below pool.options.max) causes intermittent "terminating
+// connection due to administrator command" errors under concurrent load, while
+// single-connection health probes pass. This check runs once at boot and logs
+// a prominent warning so the issue is caught before users hit it.
+async function validateConnectionLimit() {
+  let client;
+  try {
+    client = await pool.connect();
+    const poolMax = pool.options.max || 10;
+    const dbUser = pool.options.user || process.env.PGUSER || "unknown";
+    const result = await client.query(
+      "SELECT rolconnlimit FROM pg_roles WHERE rolname = $1",
+      [dbUser]
+    );
+    if (result.rows.length > 0) {
+      const limit = result.rows[0].rolconnlimit;
+      // rolconnlimit = -1 means unlimited (default); any positive value below
+      // poolMax will starve the pool under load.
+      if (limit !== -1 && limit < poolMax) {
+        console.error(
+          `[${SERVICE}] CONNECTION LIMIT WARNING: role '${dbUser}' has rolconnlimit=${limit} ` +
+          `but pool max=${poolMax}. Under concurrent load, connections beyond ${limit} will be ` +
+          `rejected by PostgreSQL. Run: ALTER ROLE ${dbUser} CONNECTION LIMIT ${poolMax};`
+        );
+      } else {
+        console.log(
+          `[${SERVICE}] connection limit check passed — role '${dbUser}' ` +
+          `rolconnlimit=${limit} (pool max=${poolMax})`
+        );
+      }
+    } else {
+      console.warn(`[${SERVICE}] connection limit check: role '${dbUser}' not found in pg_roles`);
+    }
+  } catch (err) {
+    console.error(`[${SERVICE}] connection limit check failed: ${err.message}`);
+  } finally {
+    if (client) client.release();
+  }
+}
+
+validateConnectionLimit().then(() => {
+  app.listen(PORT, () => {
+    console.log(`[${SERVICE}] listening on :${PORT}`);
+  });
 });
