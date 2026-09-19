@@ -27,6 +27,18 @@ write_files:
       set -u
       EXPORT_DIR=/data/exports
       mkdir -p "$EXPORT_DIR" 2>/dev/null
+
+      # Guard: remove any non-export files that may have accumulated on the data disk
+      find "$EXPORT_DIR" -maxdepth 1 -type f ! -name 'grades-*.csv' -delete 2>/dev/null
+
+      # Guard: abort early if disk is above 90% to preserve space for system operations
+      USED_PCT=$(df --output=pcent /data 2>/dev/null | tail -1 | tr -d ' %')
+      if [ "${USED_PCT:-0}" -ge 90 ]; then
+        logger -t zava-export "nightly grade export job FAILED"
+        logger -t zava-export "export write error: /data is ${USED_PCT}% full — aborting to prevent disk exhaustion"
+        exit 1
+      fi
+
       TS=$(date +%Y%m%d-%H%M%S)
       OUT="$EXPORT_DIR/grades-$TS.csv"
       ERRFILE=$(mktemp)

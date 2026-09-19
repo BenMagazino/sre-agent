@@ -72,7 +72,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2023-09-01' = {
           lun: 0
           name: 'datadisk-${vmName}'
           createOption: 'Empty'
-          diskSizeGB: 8
+          diskSizeGB: 32
           managedDisk: { storageAccountType: 'Standard_LRS' }
         }
       ]
